@@ -1,6 +1,7 @@
 """Small local intent model, evidence retrieval and optional language model adapter."""
 from collections import Counter
 import json
+import http.client
 import math
 import os
 import re
@@ -90,20 +91,22 @@ def classify(query, corrections=()):
     # Multinomial naive Bayes with add-one smoothing. Feedback is scoped to similar issues.
     counts = {k: Counter(tokens(" ".join(lines))) for k, lines in TRAINING.items()}
     vocabulary = set().union(*counts.values())
-    words = set(tokens(query)) & vocabulary
+    words = set(tokens(query)) & vocabulary - set("a the it we an is our this on for to in of are my i please".split())
     scores = {k: sum(math.log((c[w]+1)/(sum(c.values())+len(vocabulary))) for w in words)
               for k, c in counts.items()}
     kind = max(scores, key=scores.get)
     reason = "Intent model matched " + ", ".join(sorted(words, key=lambda w: (-counts[kind][w],w))[:6]) + "."
+    if not terms(query) - {"help","hi","hey","hello","something","please","issue"}:
+        return "Unclear", "A concrete task or problem is still missing."
     if re.search(r"\b(broken|fails?|failed|errors?|incorrect|wrong|unable|cannot|can't|stopped|crash\w*|mismatch|not (?:working|allowing|matching|receiving)|slow|timeout|500)\b", query, re.I):
         kind, reason = "Bug", "The report describes unexpected behavior or a failure."
     elif re.search(r"\b(existing|enhance|extend|current|redesign)\b", query, re.I):
         kind, reason = "Enhancement", "The request changes an existing capability."
     elif re.search(r"\b(permission|configured|configuration|policy|grant access|settings)\b", query, re.I):
         kind, reason = "Operations", "Access, settings or policy may explain the request."
-    elif re.search(r"\b(we need|add|build|new|introduce|would like|create)\b", query, re.I):
+    elif re.search(r"\b(we need|want|add|build|new|introduce|would like|create)\b", query, re.I):
         kind, reason = "Feature", "The requester describes a desired capability or outcome."
-    elif not words - set("a the it we an is our this on for to in of are".split()):
+    elif not words:
         kind, reason = "Unclear", "There is too little evidence to infer intent."
     for original, corrected in corrections:
         if similarity(original, query) >= .88:
@@ -121,20 +124,20 @@ def extract(message, product):
             return re.search(pattern, line, re.I)
         if product:
             roles = has(r"\b(?:(?:field|support|collection|sales|call center|loan|collections) )?(agents?|supervisors?|managers?|customers?|analysts?|admins?|operators?|users?|staff|reps?|teams?|auditors?|reviewers?)\b")
-            if roles:
+            if roles and roles.group().lower() != "agent":
                 result.setdefault("users", roles.group())
             if has(r"\b(spend|spends|waste|wasting|manually|struggle|takes?|delays?|lose|lost|pain|cannot|retype|slow|because|bottleneck|hours? per)\b"):
                 result["problem"] = line
-            if has(r"\d") and has(r"\b(target|goal|reduce|cut|increase|improve|save|under|below|within|to|by|less|more)\b"):
+            if has(r"\d") and has(r"\b(target|goal|reduce|cut|increase|improve|save|under|below|within|less|more|from .+ to)\b"):
                 result["outcome"] = line
-            if has(r"\b(add|build|send|generate|export|download|pilot|launch|allow|summary|summaries|template[s]?|must|only|include|exclude|automate|use|implement|require|enable|disable)\b"):
+            if not ("problem" in result and result["problem"] == line) and has(r"\b(add|build|send|generate|export|download|pilot|launch|allow|summary|summaries|template[s]?|must|only|include|exclude|automate|use|implement|require|enable|disable)\b"):
                 result["scope"] = line
         else:
             if has(r"\b(after|when|since|yesterday|today|on mobile|during|steps|branch|mumbai|reproduce|campaign|at \d|every time|retail|pilot|support)\b|\d{4}-"):
                 result["context"] = line
             if has(r"\b(should|expect\w*|ledger|versus|vs|instead of|correct (?:value|total)|supposed|normally)\b"):
                 result["expected"] = line
-            if has(r"\b(shows?|showing|actual|displays?|see|returns?|errors?|crash\w*|fails?|stopped|not (?:working|allowing|receiving)|slow|timeout|wrong|cannot|missing|incorrect|500)\b"):
+            if has(r"\b(shows?|showing|actual|displays?|see|returns?|errors?|crash\w*|fails?|stopped|not (?:working|allowing|receiving|reaching|arriving|delivered|sending)|slow|timeout|wrong|cannot|missing|incorrect|500)\b"):
                 result["actual"] = line
             if has(r"\b(users?|agents?|customers?|team|all|everyone|blocked|affects?|impact\w*|supervisors?|staff|unable)\b"):
                 result["impact"] = line
@@ -164,7 +167,7 @@ def consult(case, message):
         "Do not invent facts. Avoid requesting secrets or personal data. Fields: " + json.dumps(FIELDS))
     context = {"initial": case["title"], "facts": case["facts"], "kind": case["kind"],
                "recent": [e["text"][:500] for e in case["events"] if e["type"] == "message"][-4:],
-               "knowledge": case["knowledge"], "latest": message}
+               "knowledge": case["knowledge"], "related": case["related"], "latest": message}
     payload = {"model": os.getenv("RELAY_MODEL", "local"), "temperature": 0,
                "max_tokens": 500, "messages": [{"role": "system", "content": instruction},
                                               {"role": "user", "content": json.dumps(context)}]}
@@ -186,5 +189,5 @@ def consult(case, message):
             question = None
         return {"kind": answer["kind"], "facts": facts, "question": question,
                 "missing": answer.get("missing"), "contradiction": answer.get("contradiction") is True}, "Model + local", int(raw.get("usage", {}).get("total_tokens", 0))
-    except Exception as error:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError, IndexError, OverflowError) as error:
         return {}, f"Local fallback ({type(error).__name__})", 0

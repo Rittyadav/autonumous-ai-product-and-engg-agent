@@ -22,7 +22,7 @@ def event(c, kind, text, actor="relay", **extra):
 def create(text, user):
     return dict(title=text.split(". ")[0][:110].rstrip("."), owner=user, status="Needs input",
                 kind="Unclear", reason="", facts={}, knowledge=[], events=[], versions=[], tickets=[],
-                conflict=None, asked=None, related=[], reminders=[], blocker="", patch=None, evidence=None)
+                conflict=None, asked=None, related=[], blocker="", patch=None, evidence=None)
 
 
 def say(c, status, message):
@@ -41,7 +41,17 @@ def ask(c, key, custom=None, proposal=None):
     if not custom and proposal and proposal.get("missing") == key and proposal.get("question"):
         question = proposal["question"]
     if any(e["text"] == question for e in c["events"]):
-        question = f"I still need a concrete example for {key}. {question}"
+        examples = {"outcome":"Which metric should change, and by how much? A percentage or time target would work.",
+                    "problem":"Walk me through the last time this happened. Where did work slow down?",
+                    "scope":"What is one thing someone must be able to do after this change?",
+                    "users":"Which role would use the first version?",
+                    "context":"Can you give one timestamp, location or set of steps for the incident?",
+                    "expected":"Which report, policy or previous behavior should I compare this with?",
+                    "actual":"What did the user see on the screen?",
+                    "impact":"Is one person affected, a whole group, or everyone?"}
+        question = examples.get(key,"Which part differs from the example above? Please share one specific detail so I can narrow this down.")
+        if any(e["text"] == question for e in c["events"]):
+            return say(c,"Escalated","I could not establish the missing context after clarification. A human should review the conversation before proceeding.")
     c["asked"] = key
     say(c, "Needs input", question)
 
@@ -63,7 +73,7 @@ def investigate(c, root):
 def bug(c, full, root, proposal):
     f = c["facts"]
     if re.search(r"\b(call\w*|dial\w*)\b", full) and re.search(r"\b(\d{1,2})(?::\d\d)?\s*(pm|am|ist|:00)\b", full):
-        match = re.search(r"\b(\d{1,2})(?::\d\d)?\s*(pm|am|ist|:00)\b", full)
+        match = list(re.finditer(r"\b(\d{1,2})(?::\d\d)?\s*(pm|am|ist|:00)\b", full))[-1]
         hour = int(match[1])
         if match[2] in ("am", "pm"):
             hour = hour % 12 + 12 * (match[2] == "pm")
@@ -87,19 +97,44 @@ def bug(c, full, root, proposal):
         e = c["evidence"] = sandbox.collect(net)
         event(c, "tool", f"Replayed GET {e['route']} for Mumbai, 12 July. API {e['actual']:,} vs ledger {e['expected']:,}.")
         normalized = full.replace(",", "")
-        if not (str(e["expected"]) in normalized and str(e["actual"]) in normalized and "mumbai" in full):
-            if c.get("previous") == "comparison" and re.search(r"\b(no|different|another|other)\b|\d{4,}", normalized.split("\n")[-1]):
-                c["evidence"]["mismatch"] = True
-                return say(c, "Escalated", "The supplied example differs from the sandbox data. I preserved both records for engineering to investigate against the correct branch and date.")
-            return ask(c, "comparison", f"I found a discrepancy in the Mumbai sample on 12 July 2026. The API shows ₹{e['actual']:,} and the ledger gives ₹{e['expected']:,}. Which branch, date and two amounts did you see? Was this settled or net after refunds?")
-        if not re.search(r"july 12|12 july|07-12|12/07|jul 12|12 jul", full):
-            return ask(c, "date", "Can you confirm the date? The connected sample covers 12 July 2026 only.")
+        expected, actual = str(e["expected"]), str(e["actual"])
+        values = re.findall(r"(?<![\d-])\d{4,}(?![\d-])", normalized)
+        values = [v for v in values if v != "2026"]
+        date_ok = re.search(r"july 12|12 july|07-12|12/07|jul 12|12 jul", full)
+        confirmed = c.get("previous") == "comparison" and normalized.split("\n")[-1].strip(" .!") in (
+            "yes", "confirmed", "yes confirmed", "that's correct", "correct")
+        if confirmed and not values:
+            f["comparison"] = "Requester confirmed the Mumbai sample, date and values."
+        elif (values and set(values) != {expected, actual} and len(values) >= 2
+              or re.search(r"\b(no|different|another|other)\b", normalized.split("\n")[-1])
+              or re.search(rf"(?:expected|should be|ledger (?:shows|says))\s*(?:is )?[₹ ]*{actual}\b", normalized)):
+            c["evidence"]["mismatch"] = True
+            return say(c, "Escalated", "The supplied example differs from the sandbox data. I preserved both records for engineering to investigate against the correct branch and date.")
+        elif expected not in values or actual not in values or "mumbai" not in full:
+            return ask(c, "comparison", f"I found a discrepancy in the Mumbai sample on 12 July 2026. The API shows ₹{e['actual']:,} and the ledger gives ₹{e['expected']:,}. Does this match your branch, date and amounts? Confirm or give the differing details.")
+        elif not date_ok:
+            if c.get("previous") == "date":
+                return say(c,"Escalated","I cannot verify this date in the connected sample. Engineering needs the matching ledger.")
+            return ask(c, "date", "What date did you check? The connected sample covers 12 July 2026 only.")
         return investigate(c, root)
     if c["kind"] == "Operations" and "context" not in f:
         return ask(c, "context", "Which workspace, role and setting are involved? What access was expected?")
-    for key in ("actual", "context", "expected", "impact"):
-        if key not in f:
-            return ask(c, key, proposal=proposal)
+    missing = {k: weight for k, weight in dict(actual=4, context=3, expected=2, impact=1).items() if k not in f}
+    if missing:
+        prompts = {}
+        if re.search(r"whatsapp|messages?|notifications?",full):
+            prompts["context"] = "Which channel or template failed, when, and what does the redacted delivery receipt show?"
+        if re.search(r"slow|latency|timeout",full):
+            prompts["expected"] = "How long does the action take now, and what was the normal response time?"
+            if "expected" in missing:
+                missing["expected"] += 3
+        if re.search(r"all users|outage|urgent|down",full) and "impact" in missing:
+            missing["impact"] += 4
+        target = proposal.get("missing")
+        if isinstance(target,str) and target in missing:
+            missing[target] += 5
+        key = max(missing, key=missing.get)
+        return ask(c, key, prompts.get(key), proposal)
     investigate(c, root)
 
 
@@ -107,13 +142,25 @@ def draft(c, user):
     f = c["facts"]
     scope, users, outcome = f["scope"], f["users"], f["outcome"]
     docs = [d["body"] for d in c["knowledge"]]
+    terms = scope.lower()
+    alternatives = f"Compare the proposed change with simplifying the current process for {users} and a no-build training pilot."
+    extra = []
+    if re.search("summar|notes",terms):
+        alternatives = "Compare editable drafts with saved note templates and a shorter manual form. Measure correction time alongside wrap time."
+        extra = ["Test a call with no transcript. Keep manual entry available if generation fails.",
+                 "For an editable draft, verify that only the reviewed text is saved to the CRM."]
+    elif re.search("csv|export|download",terms):
+        alternatives = "Compare scheduled delivery with an on-demand export and a filtered report link. Check recipient access at delivery time."
+        extra = ["For a known filtered dataset, exported rows and totals must match the authorized source.",
+                 "With an empty result set, show a clear empty state without sending stale records."]
     sections = {
         "Problem": f["problem"], "Affected users": users, "Proposed scope": scope,
         "Success metric": outcome + " Compare the pilot group with its pre-launch baseline over equal periods.",
         "Existing capabilities and dependencies": " ".join(docs) or "No verified documentation found. Confirm integration ownership and data access before rollout.",
-        "Alternatives": f"Compare the proposed change with simplifying the current process for {users} and a no-build training pilot.",
+        "Alternatives": alternatives,
         "Acceptance criteria": [
             f"Given an authorized member of {users}, the primary flow supports this requirement → {scope}",
+            *extra,
             "A user without permission cannot access the change. Verify both roles in integration tests.",
             "A failed dependency displays a retry option and preserves prior work. Retrying must avoid duplicate results.",
             f"Record usage and measure the agreed outcome → {outcome}"],
@@ -126,24 +173,34 @@ def draft(c, user):
 
 def product(c, user, proposal):
     f = c["facts"]
-    if "problem" not in f:
-        audience = f.get("users", "the affected team")
-        if audience.lower() == "agent":
-            audience = "agents"
-        return ask(c, "problem", f"What’s taking up time for {audience} today? Describe one task and its impact before we choose a solution.")
-    for key in ("users", "outcome", "scope"):
-        if key not in f:
-            if key == "scope":
-                alternative = c["knowledge"][0]["body"] if c["knowledge"] else "A process change may be enough."
-                return ask(c, key, f"{alternative} What should the first version do, and why would it work better?")
-            return ask(c, key, proposal=proposal)
-    draft(c, user)
+    target = proposal.get("missing")
+    if isinstance(target,str) and target in ("users","problem","outcome","scope") and target not in f and proposal.get("question"):
+        return ask(c,target,proposal=proposal)
+    priorities = {"problem":4, "users":3, "outcome":2, "scope":1}
+    if c["knowledge"] and "scope" in f:
+        priorities["users"] += 2
+    if "problem" in f and re.search(r"\d",f["problem"]):
+        priorities["outcome"] += 2
+    missing = priorities.keys() - f.keys()
+    if not missing:
+        return draft(c,user)
+    key = max(sorted(missing),key=priorities.get)
+    audience = f.get("users", "the affected team")
+    alternative = c["knowledge"][0]["body"] if c["knowledge"] else "A process change may be enough."
+    prompts = {
+        "problem": f"What’s taking up time for {audience} today? Describe one task and its impact before we choose a solution.",
+        "scope": f"{alternative} What should the first version do, and why would it work better?",
+        "users": "Which team or role is affected? Who should have access to the change?",
+        "outcome": f"How would you measure improvement for {audience}? Give a baseline and numeric target."
+    }
+    return ask(c,key,prompts[key])
 
 
 def respond(c, user, message, others, root, forced=None, fresh=False):
     start = time.monotonic()
     initial = not c["events"]
-    event(c, "message", message, user)
+    if not forced and not c.pop("separating",False):
+        event(c, "message", message, user)
     full = "\n".join(e["text"] for e in c["events"] if e["type"] == "message").lower()
     c["knowledge"] = reason.retrieve(full)
     previous = c["asked"]
@@ -153,7 +210,8 @@ def respond(c, user, message, others, root, forced=None, fresh=False):
                           for o in others if o["kind"] != "Duplicate"], reverse=True)
         c["related"] = [{"id": i, "title": o["title"], "status": o["status"],
                          "lesson": o.get("resolution") or o["reason"],
-                         "prd": len(o["versions"])} for score, i, o in matches[:4] if score >= .42]
+                         "prd": len(o["versions"]),
+                         "prior_scope":o["versions"][-1]["facts"]["scope"] if o["versions"] else None} for score, i, o in matches[:4] if score >= .42]
         if not fresh and matches and matches[0][0] >= .96 and len(reason.terms(message)) >= 3:
             _, i, original = matches[0]
             if original["status"] != "Closed":
@@ -181,15 +239,19 @@ def respond(c, user, message, others, root, forced=None, fresh=False):
     product_case = kind in PRODUCT
     f = c["facts"]
     extracted = {**reason.extract(message, product_case), **advice.get("facts", {})}
-    if previous in (*reason.FIELDS, "trace") and previous not in extracted and not forced:
+    if previous in (*reason.FIELDS, "trace") and previous not in extracted and not forced and (previous in ("users","problem","scope","outcome")) == product_case:
         if not extracted and message.strip().lower() not in ("yes","no","ok","unknown","i don't know","not sure"):
             extracted[previous] = message
     if product_case:
         if "outcome" in extracted and not re.search(r"\d", extracted["outcome"]):
             extracted.pop("outcome")
-        if "scope" in f and (advice.get("contradiction") or reason.conflict(f["scope"], message)
+        if "scope" in f and (advice.get("contradiction") or
+                            (reason.conflict(f["scope"], message) and not extracted)
                             or (c["versions"] and not extracted)):
             extracted.setdefault("scope", message)
+        if "users" in f and "users" in extracted and "scope" in extracted and previous != "users":
+            # Recipients of an export are not necessarily the affected operators.
+            extracted.pop("users")
         changes = {k:v for k,v in extracted.items() if k in f and f[k].lower() != v.lower()
                    and k in ("scope", "outcome", "problem", "users")}
         if changes and (c["versions"] or "scope" in changes or "outcome" in changes):
@@ -207,13 +269,15 @@ def actions(c, user):
     role, status = PEOPLE[user][1], c["status"]
     result = []
     if status == "Linked":
-        return ["separate"]
+        return ["separate"] if user == c["owner"] or role != "Requester" else []
     if status == "Closed":
         return ["reopen"] if user == c["owner"] else []
-    if status in ("Needs input", "Approval", "Escalated"):
+    if status in ("Needs input", "Approval", "Escalated") and not c["tickets"]:
         result.append("reply")
     if status == "Conflict" and role == "Stakeholder":
         result += ["keep", "accept"]
+    if status == "In progress" and role == "Stakeholder" and c["versions"]:
+        result += ["amend"]
     if status == "Approval" and role == "Stakeholder":
         result += ["approve","revise"]
     if status == "Review PR" and role == "Engineer":
@@ -226,7 +290,7 @@ def actions(c, user):
         result += ["unblock"]
     if status == "Verify" and user == c["owner"]:
         result += ["confirm","reopen"]
-    if status in ("Needs input","Escalated","Approval") and role in ("Engineer","Stakeholder"):
+    if status in ("Needs input","Escalated","Approval") and not c["tickets"] and role in ("Engineer","Stakeholder"):
         result += ["correct"]
     return result
 
@@ -239,13 +303,23 @@ def act(c, user, cmd, body, others, root):
     if cmd not in actions(c, user):
         raise Denied("Your role or the current case state does not allow that action.")
     msg = body.get("text","").strip()
-    if cmd in ("reply","reopen","reject","block","unblock","done","revise","keep","accept","correct") and not msg:
+    if cmd in ("reply","amend","reopen","reject","block","unblock","done","revise","keep","accept","correct") and not msg:
         raise ValueError("Add a reason or evidence first.")
     if cmd == "reply":
         return respond(c,user,msg,others,root)
     event(c, "action", f"{cmd.capitalize()} · {msg}".rstrip(" ·"), user)
+    if cmd == "amend":
+        c["conflict"] = {"before":dict(c["facts"]), "proposed":{**c["facts"],"scope":msg},
+                         "by":user,"fields":["scope"],"previous":c["status"]}
+        return say(c,"Conflict","Delivery paused. Compare the proposed scope with the approved version before changing any tickets.")
     if cmd in ("keep","accept"):
         choice = c["conflict"]
+        if choice["previous"] == "In progress":
+            if cmd == "keep":
+                c["conflict"] = None
+                return say(c,"In progress","Approved scope retained. Existing tickets can continue.")
+            c["versions"][-1]["superseded_tickets"] = c["tickets"]
+            c["tickets"] = []
         c["facts"] = choice["proposed" if cmd == "accept" else "before"]
         c["conflict"] = None
         return product(c,user,{})
@@ -253,11 +327,13 @@ def act(c, user, cmd, body, others, root):
         kind = body.get("kind")
         if kind not in reason.KINDS:
             raise ValueError("Select a valid classification.")
+        event(c,"decision","Preserved evidence before rerouting", evidence=c["evidence"],attempt=c["patch"],facts=c["facts"])
         c.update(correction=kind, facts={}, patch=None, evidence=None, asked=None)
-        return respond(c,user,c["events"][0]["text"],others,root,forced=kind)
+        context = "\n".join(e["text"] for e in c["events"] if e["type"] == "message")
+        return respond(c,user,context,others,root,forced=kind)
     if cmd == "separate":
         c.pop("linked")
-        c.update(kind="Unclear",reason="")
+        c.update(kind="Unclear",reason="",separating=True)
         return respond(c,user,c["events"][0]["text"],others,root)
     if cmd == "approve":
         v = c["versions"][-1]
@@ -277,6 +353,9 @@ def act(c, user, cmd, body, others, root):
         c["patch"]["state"] = "Rejected"
         return say(c,"Escalated","Review declined. Engineering owns the next investigation.")
     if cmd == "retry":
+        if c.get("patch"):
+            event(c,"tool","Archived previous attempt",attempt=c["patch"])
+            c["patch"] = None
         return bug(c, "\n".join(e["text"].lower() for e in c["events"] if e["type"]=="message"),root,{})
     if cmd == "block":
         c.update(blocker=msg, resume=c["status"])
@@ -294,6 +373,9 @@ def act(c, user, cmd, body, others, root):
         return say(c,"Verify","Delivery evidence recorded. Does this resolve the original request? Confirm the outcome or reopen with details.")
     if cmd == "confirm":
         c["resolution"] = next(e["text"] for e in reversed(c["events"]) if e["type"] == "reply")
+        delivery = [e["text"] for e in c["events"] if e["type"]=="action" and e["text"].startswith("Done")]
+        if delivery:
+            c["resolution"] = " ".join(delivery[-2:])
         return say(c,"Closed","The requester confirmed the outcome. This case is available to future investigations.")
     if cmd == "reopen":
         c.pop("resolution",None)
